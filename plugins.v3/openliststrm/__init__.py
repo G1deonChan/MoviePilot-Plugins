@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import datetime
+from time import perf_counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -54,6 +55,7 @@ from .strmutil import (
 )
 from .tasks import TaskConfig, parse_tasks, tasks_to_text
 from .treecache import TreeCache
+from .writer import write_strm
 
 
 class OpenListStrm(_PluginBase):
@@ -66,7 +68,7 @@ class OpenListStrm(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/DecaChI/MoviePilot-Plugins/main/icons/openliststrm.png"
     # 插件版本
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
     # 插件作者
     plugin_author = "DecaChI"
     # 作者主页
@@ -511,8 +513,8 @@ class OpenListStrm(_PluginBase):
                                     "model": "workers",
                                     "label": "并发线程数",
                                     "placeholder": str(DEFAULT_WORKERS),
-                                    "hint": f"默认 {DEFAULT_WORKERS}。遍历时并发请求 OpenList，"
-                                            "实测比串行快约 6 倍；填 1 可退回串行",
+                                    "hint": f"默认 {DEFAULT_WORKERS}。控制远端目录遍历和本地 STRM "
+                                            "目录写入的并发数；填 1 可退回串行",
                                     "persistent-hint": True,
                                 },
                             }]),
@@ -795,6 +797,7 @@ class OpenListStrm(_PluginBase):
         # 目录树缓存（每个任务独立命名空间，避免不同规则互相污染）
         cache = self._make_cache(task.id)
 
+        scan_start = perf_counter()
         result = scan(
             client=client,
             rules=rules,
@@ -809,10 +812,14 @@ class OpenListStrm(_PluginBase):
             workers=self._workers,
             use_index=self._use_index,
         )
+        scan_seconds = perf_counter() - scan_start
         for message in result.errors:
             logger.warning(f"[{task.display_name}] {message}")
 
-        created, skipped = self._write_strm(result.planned, force=task.force_overwrite)
+        write_start = perf_counter()
+        created, skipped = write_strm(result.planned, force=task.force_overwrite,
+                                      workers=self._workers, log_error=logger.error)
+        write_seconds = perf_counter() - write_start
 
         # 字幕 / 元数据 / 图片等下载为本地实体文件
         download_summary = ""
@@ -831,7 +838,8 @@ class OpenListStrm(_PluginBase):
         logger.info(
             f"任务「{task.display_name}」完成：目录 {result.dirs_scanned} 个、"
             f"视频 {result.videos_found} 个，新增 strm {created}、跳过 {skipped}"
-            f"{download_summary}，耗时 {elapsed}s"
+            f"{download_summary}，耗时 {elapsed}s（扫描 {scan_seconds:.2f}s，"
+            f"STRM 写入 {write_seconds:.2f}s）"
             + (f"；缓存命中 {cache_stats.get('hits')} / 未命中 {cache_stats.get('misses')} "
                f"/ 过期 {cache_stats.get('stale')}" if cache_stats else "")
         )
@@ -1179,31 +1187,6 @@ class OpenListStrm(_PluginBase):
             return False
 
     # ------------------------------------------------------------------ strm 写入
-    @staticmethod
-    def _write_strm(planned: List[Tuple[str, str]], force: bool = False) -> Tuple[int, int]:
-        """把计划写入磁盘，返回 (新增数, 跳过数)。
-
-        :param force: 为 True 时覆盖已存在的 strm（用于刷新内容）
-        """
-        created = skipped = 0
-        for target, content in planned:
-            try:
-                path = Path(target)
-                if not content:
-                    continue        # 附属文件占位，当前版本不复制内容
-                if path.exists() and not force:
-                    skipped += 1
-                    continue
-                path.parent.mkdir(parents=True, exist_ok=True)
-                # 原子写入：先写临时文件再替换，避免刮削读到半个文件
-                tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_text(content, encoding="utf-8")
-                tmp.replace(path)
-                created += 1
-            except Exception as err:  # noqa: BLE001
-                logger.error(f"写入 strm 失败：{target} -> {err}")
-        return created, skipped
-
     def _collect_all_strm(self) -> List[Path]:
         """收集所有任务输出目录下的 strm 文件（只读，不删除）。"""
         found: List[Path] = []

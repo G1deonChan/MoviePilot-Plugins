@@ -53,9 +53,53 @@ from mp_plugin_openliststrm.tasks import (  # noqa: E402
     tasks_to_text,
 )
 from mp_plugin_openliststrm.treecache import TreeCache  # noqa: E402
+from mp_plugin_openliststrm.writer import write_strm  # noqa: E402
 
 BASE = "https://openlist.example.com"
 VIDEO = [".mkv", ".mp4"]
+
+
+class TestStrmWriter:
+    @pytest.mark.parametrize("workers", [1, 8])
+    def test_collisions_and_overwrite(self, tmp_path, workers):
+        a = tmp_path / "剧集" / "同名.strm"
+        b = tmp_path / "电影" / "另一部.strm"
+        plan = [(str(a), "first"), (str(b), "视频"), (str(a), "last")]
+        options = dict(workers=workers, log_error=pytest.fail)
+        assert write_strm(plan, force=False, **options) == (2, 1)
+        assert a.read_text(encoding="utf-8") == "first"
+        assert b.read_text(encoding="utf-8") == "视频"
+        assert write_strm(plan, force=True, **options) == (3, 0)
+        assert a.read_text(encoding="utf-8") == "last"
+
+    def test_rescan_checks_only_missing_files(self, tmp_path, monkeypatch):
+        files = [tmp_path / f"ep{i}.strm" for i in range(24)]
+        for path in files[:-1]:
+            path.write_bytes(b"custom")
+        checked = []
+        exists = Path.exists
+
+        def record(path):
+            checked.append(path)
+            return exists(path)
+
+        monkeypatch.setattr(Path, "exists", record)
+        plan = [(str(path), "new") for path in files]
+        assert write_strm(plan, force=False, workers=8, log_error=pytest.fail) == (1, 23)
+        assert checked == [files[-1]]
+        assert files[0].read_bytes() == b"custom"
+        assert files[-1].read_bytes() == b"new"
+
+    def test_failed_replace_continues_and_removes_temp(self, tmp_path):
+        blocked = tmp_path / "blocked.strm"
+        blocked.mkdir()
+        good = tmp_path / "next.strm"
+        errors = []
+        plan = [(str(blocked), "bad"), (str(good), "good")]
+        assert write_strm(plan, force=True, workers=8, log_error=errors.append) == (1, 0)
+        assert len(errors) == 1
+        assert good.read_bytes() == b"good"
+        assert set(tmp_path.iterdir()) == {blocked, good}
 
 
 # ===================================================================== 目录树缓存
