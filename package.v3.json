@@ -1,15 +1,16 @@
 {
   "OpenListStrm": {
     "name": "OpenList Strm",
-    "description": "无需挂载，直接读取 OpenList 目录树生成 strm（字幕下载为本地文件），支持多实例多任务与失效清理。",
+    "description": "免挂载直连 OpenList 生成 STRM（字幕自动下载），支持索引加速、多实例多任务与失效清理。",
     "labels": "云盘,工具",
-    "version": "1.6.1",
-    "icon": "https://raw.githubusercontent.com/DecaChI/MoviePilot-Plugins/main/icons/openliststrm.png",
-    "author": "DecaChI",
+    "version": "1.6.2",
+    "icon": "https://raw.githubusercontent.com/G1deonChan/MoviePilot-Plugins/main/icons/openliststrm.png",
+    "author": "G1deonChan",
     "level": 2,
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.6.2": "全面优化 MoviePilot 插件卡片、配置弹窗与详情弹窗：①配置页重构为「基础开关 + 任务列表主卡 + 三组进阶折叠面板」，去除重复按钮与大段静态提示，修复 Vue 3 onClick 事件绑定并为数字项/开关联动补全校验；②修复详情页 VCardTitle 标题不显示与所有按钮因 PageRender 不执行 onclick 字符串而点击无响应的问题，全面切换为原生 events.click 交互；③详情页新增 4 项状态概览卡、任务/缓存/失效项标准 VTable 表格、单任务运行/测试入口以及页内两步确认与操作结果提示；④同步插件卡片图标与作者主页链接至 G1deonChan。",
       "v1.6.1": "STRM 按输出目录并发写入，同目录批量识别已有文件，减少剧集首次生成和重复扫描的磁盘操作。任务日志分别显示扫描和 STRM 写入耗时。",
       "v1.6.0": "性能大改：优先查询 OpenList 的**搜索索引**（/api/fs/search），该接口查服务端本地索引且 parent 递归匹配整棵子树，一次查询即可拿到全部文件，不再逐目录请求。索引不可用（未开启、未建完、超时）时**自动回退**到 v1.5.0 的并发遍历，两条路径产出完全一致。索引模式需在 OpenList 中开启「搜索索引」（database / bleve / meilisearch 均可）并构建完成；插件已对 v4.2.6 实测验证。另修复：远端 .strm 不再被当作视频处理。",
       "v1.5.0": "性能：遍历改为**按层并发**（BFS + 线程池），实测比串行快约 6 倍，大库不再需要等好几分钟。单次 API 请求约 111ms，/EmbyCloud 有 852+ 目录，过去逐目录串行递归；现默认 8 线程并发（实测 8 线程已达收益上限，16 线程无进一步提升），可在配置中调整或填 1 退回串行。并发只改变请求顺序、不改变结果：产出统一排序，保证稳定可复现；目录不会被重复请求；单个目录失败仍只跳过该目录。同时为客户端 token 读写加锁，避免并发下重复登录或互相清空 token。",

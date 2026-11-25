@@ -48,13 +48,12 @@ from .openlist import OpenListClient, OpenListError
 from .scanner import DEFAULT_WORKERS, parse_rules, scan
 from .strmutil import (
     DEFAULT_DOWNLOAD_EXT,
-    DEFAULT_SKIP_DIRS,
-    DEFAULT_SKIP_FILES,
     DEFAULT_VIDEO_EXT,
     parse_multiline_list,
 )
 from .tasks import TaskConfig, parse_tasks, tasks_to_text
 from .treecache import TreeCache
+from .ui import build_form, build_page
 from .writer import write_strm
 
 
@@ -64,15 +63,15 @@ class OpenListStrm(_PluginBase):
     # 插件名称
     plugin_name = "OpenList Strm"
     # 插件描述
-    plugin_desc = "无需挂载，直接读取 OpenList 目录树生成 strm 文件，交由 MoviePilot 刮削入库。"
+    plugin_desc = "免挂载直连 OpenList 生成 STRM（字幕自动下载），支持索引加速、多实例多任务与失效清理。"
     # 插件图标
-    plugin_icon = "https://raw.githubusercontent.com/DecaChI/MoviePilot-Plugins/main/icons/openliststrm.png"
+    plugin_icon = "https://raw.githubusercontent.com/G1deonChan/MoviePilot-Plugins/main/icons/openliststrm.png"
     # 插件版本
-    plugin_version = "1.6.1"
+    plugin_version = "1.6.2"
     # 插件作者
-    plugin_author = "DecaChI"
+    plugin_author = "G1deonChan"
     # 作者主页
-    author_url = "https://github.com/DecaChI"
+    author_url = "https://github.com/G1deonChan"
     # 插件配置项ID前缀
     plugin_config_prefix = "openliststrm_"
     # 加载顺序
@@ -123,11 +122,20 @@ class OpenListStrm(_PluginBase):
     _broken_items: List[dict] = []
     # 详情页最多展示的失效项条数（仅影响展示，不影响清理范围）
     _broken_display_limit: int = 50
+    # 详情页运行期交互状态（仅存于内存，不写入配置）
+    _last_run_stats: Dict[str, dict] = {}
+    _last_action_notice: Optional[Tuple[str, str, str]] = None
+    _pending_confirm: str = ""
+    _strm_preview: Optional[dict] = None
 
     # ------------------------------------------------------------------ 生命周期
     def init_plugin(self, config: dict = None) -> None:
         """读取配置并建立本次运行所需状态；可被重复调用。"""
         self.stop_service()
+        if "_last_run_stats" not in self.__dict__:
+            self._last_run_stats = {}
+        self._pending_confirm = ""
+        self._strm_preview = None
 
         config = config or {}
         self._enabled = bool(config.get("enabled"))
@@ -332,409 +340,44 @@ class OpenListStrm(_PluginBase):
              "auth": "bear", "summary": "预览将被清空的 strm 清单（只读）"},
             {"path": "/strm/clear", "endpoint": self.api_strm_clear, "methods": ["POST"],
              "auth": "bear", "summary": "清空全部 strm（需确认后调用）"},
+            {"path": "/page/confirm/{action}", "endpoint": self.api_page_confirm, "methods": ["POST"],
+             "auth": "bear", "summary": "详情页危险操作二次确认状态切换"},
         ]
 
     # ------------------------------------------------------------------ 配置页
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """返回配置页面 JSON 与默认配置。"""
-        return [
-            {
-                "component": "VForm",
-                "content": [
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(3, [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}]),
-                            self._col(3, [{"component": "VSwitch", "props": {"model": "onlyonce", "label": "立即运行一次"}}]),
-                            self._col(3, [{"component": "VSwitch", "props": {"model": "notify", "label": "发送通知"}}]),
-                            self._col(3, [{"component": "VSwitch", "props": {"model": "download_enabled", "label": "启用文件下载"}}]),
-                        ],
-                    },
-
-                    # ---------------- 任务列表（核心配置） ----------------
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(12, [{
-                                "component": "VAlert",
-                                "props": {
-                                    "type": "primary", "variant": "tonal",
-                                    "text": "任务列表：一行一个任务，字段用 | 分隔。\n"
-                                            "任务名 | OpenList地址 | Token或账号:密码 | 扫描规则 | 执行周期 | 选项\n"
-                                            "· 前 4 段必填，后两段可省略\n"
-                                            "· 扫描规则格式：OpenList路径#本地输出目录[#包含正则[#排除正则]]，多条用 ; 分隔\n"
-                                            "· 每个任务可配不同的 OpenList 地址与凭据，支持多个实例\n"
-                                            "· 选项（逗号分隔）：force 强制覆盖、detect 完成后检测失效、off 停用",
-                                    "style": "white-space: pre-line;",
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(12, [{
-                                "component": "VTextarea",
-                                "props": {
-                                    "model": "tasks",
-                                    "label": "任务列表",
-                                    "rows": 8,
-                                    "placeholder": "电影 | https://openlist.example.com | openlist-xxxx | /EmbyCloud/电影#/volume1/video/strm/source | 0 30 4 * * *\n"
-                                                   "动漫 | https://ani.example.com | admin:密码 | /Ani#/volume1/video/anistrm/source | 0 30 6 * * * | detect",
-                                    "hint": "以 # 开头的行视为注释，可留空行分组",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(4, [{
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "primary", "variant": "tonal", "prepend-icon": "mdi-play",
-                                    "onclick": "function(e) { window.MoviePilotAPI.get('plugin/OpenListStrm/run')"
-                                               ".then(function(r) { alert(r && r.message ? r.message : '已触发执行') })"
-                                               ".catch(function(err) { console.error(err); alert('触发失败') }) }",
-                                },
-                                "text": "立即执行全部任务",
-                            }]),
-                            self._col(4, [{
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "info", "variant": "tonal", "prepend-icon": "mdi-lan-connect",
-                                    "onclick": "function(e) { window.MoviePilotAPI.get('plugin/OpenListStrm/test')"
-                                               ".then(function(r) { alert(r && r.message ? r.message : '测试完成') })"
-                                               ".catch(function(err) { console.error(err); alert('测试失败') }) }",
-                                },
-                                "text": "测试连接",
-                            }]),
-                            self._col(4, [{
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "warning", "variant": "tonal", "prepend-icon": "mdi-database-remove",
-                                    "onclick": "function(e) { if (!confirm('确定清空目录树缓存？下次执行会重新全量遍历。')) return;"
-                                               " window.MoviePilotAPI.post('plugin/OpenListStrm/cache/clear', {})"
-                                               ".then(function(r) { alert(r && r.message ? r.message : '已清空') })"
-                                               ".catch(function(err) { console.error(err); alert('清空失败') }) }",
-                                },
-                                "text": "清空目录树缓存",
-                            }]),
-                        ],
-                    },
-
-                    # ---------------- 文件处理规则 ----------------
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(12, [{
-                                "component": "VAlert",
-                                "props": {
-                                    "type": "info", "variant": "tonal",
-                                    "text": "文件处理规则：第一类扩展名生成 .strm（指向云盘直链）；"
-                                            "第二类下载为本地真实文件（字幕/NFO/封面，播放与刮削需要）；"
-                                            "其余一律忽略。",
-                                    "style": "white-space: pre-line;",
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(6, [{
-                                "component": "VTextField",
-                                "props": {
-                                    "model": "video_ext",
-                                    "label": "① 生成 strm 的扩展名",
-                                    "placeholder": ".mp4,.mkv,.ts,.iso",
-                                    "hint": f"留空使用内置默认（{len(DEFAULT_VIDEO_EXT)} 种视频格式）",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                            self._col(6, [{
-                                "component": "VTextField",
-                                "props": {
-                                    "model": "download_ext",
-                                    "label": "② 下载为本地文件的扩展名",
-                                    "placeholder": ".srt,.ass,.nfo,.jpg",
-                                    "hint": f"留空使用内置默认（{len(DEFAULT_DOWNLOAD_EXT)} 种）",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(6, [{
-                                "component": "VTextarea",
-                                "props": {
-                                    "model": "skip_dirs",
-                                    "label": "③ 额外跳过的目录名（可选）",
-                                    "rows": 3,
-                                    "placeholder": "我的备份目录\n临时下载",
-                                    "hint": f"一行一个或逗号分隔。内置已跳过 {len(DEFAULT_SKIP_DIRS)} 个垃圾目录"
-                                            "（@eaDir、#recycle、.git、隐藏目录等）",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                            self._col(6, [{
-                                "component": "VTextarea",
-                                "props": {
-                                    "model": "skip_files",
-                                    "label": "④ 额外跳过的文件名（可选，支持 * ? 通配）",
-                                    "rows": 3,
-                                    "placeholder": "*广告*\n*.txt\nsample.*",
-                                    "hint": f"内置已跳过 {len(DEFAULT_SKIP_FILES)} 类无关文件"
-                                            "（临时文件、广告、推广、url/lnk 等）",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(6, [{
-                                "component": "VTextField",
-                                "props": {
-                                    "model": "download_max_files",
-                                    "label": "单次最多下载文件数",
-                                    "placeholder": "0",
-                                    "hint": "0 表示不限。首次全量下载较多时可设 500 分批完成",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                            self._col(6, [{
-                                "component": "VTextField",
-                                "props": {
-                                    "model": "workers",
-                                    "label": "并发线程数",
-                                    "placeholder": str(DEFAULT_WORKERS),
-                                    "hint": f"默认 {DEFAULT_WORKERS}。控制远端目录遍历和本地 STRM "
-                                            "目录写入的并发数；填 1 可退回串行",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                        ],
-                    },
-
-                    # ---------------- 缓存 ----------------
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(12, [{
-                                "component": "VAlert",
-                                "props": {
-                                    "type": "info", "variant": "tonal",
-                                    "text": "性能：优先查询 OpenList 的搜索索引（一次拿到整棵子树），"
-                                            "索引不可用时自动回退到并发遍历。\n"
-                                            "索引需在 OpenList 里开启「搜索索引」并构建完成，"
-                                            "否则插件会自动走遍历路径，结果一致。",
-                                    "style": "white-space: pre-line;",
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(6, [{"component": "VSwitch", "props": {"model": "use_index", "label": "使用搜索索引加速"}}]),
-                            self._col(6, [{
-                                "component": "VTextField",
-                                "props": {
-                                    "model": "cache_ttl_hours",
-                                    "label": "缓存最长有效时长（小时）",
-                                    "placeholder": "0",
-                                    "hint": "仅遍历路径使用。0 表示只依赖目录 mtime",
-                                    "persistent-hint": True,
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(12, [{
-                                "component": "VAlert",
-                                "props": {
-                                    "type": "info", "variant": "tonal",
-                                    "text": "目录树缓存：按目录 mtime 持久化遍历结果，"
-                                            "远端无变化时直接复用。实测 795 个目录全量扫描 114s，"
-                                            "命中缓存后 0.3s。",
-                                    "style": "white-space: pre-line;",
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(4, [{"component": "VSwitch", "props": {"model": "cache_enabled", "label": "启用目录树缓存"}}]),
-                            self._col(4, [{
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "warning", "variant": "tonal", "prepend-icon": "mdi-database-remove",
-                                    "class": "mt-2",
-                                    "onclick": "function(e) { if (!confirm('确定清空目录树缓存？下次执行会重新全量遍历。')) return;"
-                                               " window.MoviePilotAPI.post('plugin/OpenListStrm/cache/clear', {})"
-                                               ".then(function(r) { alert(r && r.message ? r.message : '已清空') })"
-                                               ".catch(function(err) { console.error(err); alert('清空失败') }) }",
-                                },
-                                "text": "清空目录树缓存",
-                            }]),
-                        ],
-                    },
-
-                    # ---------------- 失效清理 ----------------
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(12, [{
-                                "component": "VAlert",
-                                "props": {
-                                    "type": "warning", "variant": "tonal",
-                                    "text": "失效 strm 清理（安全模式）：保存配置与定时任务都【不会】删除任何文件。\n"
-                                            "必须先点「检测失效 strm」，在插件详情页看到清单后，再点「清理失效项」。",
-                                    "style": "white-space: pre-line;",
-                                },
-                            }]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(4, [{"component": "VSwitch", "props": {"model": "cleanup_delete_strm", "label": "删除失效 strm"}}]),
-                            self._col(4, [{"component": "VSwitch", "props": {"model": "cleanup_delete_hardlinks", "label": "同时删除硬链接"}}]),
-                            self._col(4, [{"component": "VSwitch", "props": {"model": "cleanup_delete_records", "label": "同时删除转移记录"}}]),
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            self._col(6, [{
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "info", "variant": "tonal", "prepend-icon": "mdi-magnify-scan",
-                                    "onclick": "function(e) { alert('已开始检测，完成后请到插件详情页查看清单并执行清理');"
-                                               " window.MoviePilotAPI.post('plugin/OpenListStrm/broken/scan', {})"
-                                               ".then(function(r) { alert(r && r.message ? r.message : '检测完成，请查看详情页') })"
-                                               ".catch(function(err) { console.error(err); alert('检测失败') }) }",
-                                },
-                                "text": "① 检测失效 strm",
-                            }]),
-                            self._col(6, [{
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "info", "variant": "tonal", "prepend-icon": "mdi-lan-connect",
-                                    "onclick": "function(e) { window.MoviePilotAPI.get('plugin/OpenListStrm/test')"
-                                               ".then(function(r) { alert(r && r.message ? r.message : '测试完成') })"
-                                               ".catch(function(err) { console.error(err); alert('测试失败') }) }",
-                                },
-                                "text": "测试第一个任务连接",
-                            }]),
-                        ],
-                    },
-                ],
-            }
-        ], {
-            "enabled": False,
-            "onlyonce": False,
-            "notify": False,
-            "video_ext": "",
-            "download_ext": "",
-            "skip_dirs": "",
-            "skip_files": "",
-            "download_enabled": True,
-            "download_max_files": 0,
-            "workers": DEFAULT_WORKERS,
-            "use_index": True,
-            "cache_enabled": True,
-            "cache_ttl_hours": 0,
-            "tasks": "",
-            "cleanup_delete_strm": True,
-            "cleanup_delete_hardlinks": False,
-            "cleanup_delete_records": False,
-        }
+        return build_form(
+            tasks=self._tasks,
+            download_enabled=self._download_enabled,
+            use_index=self._use_index,
+            workers=self._workers,
+            cache_enabled=self._cache_enabled,
+        )
 
     def get_page(self) -> Optional[List[dict]]:
-        """返回详情页：任务概览、缓存状态、失效 strm 列表与清理按钮。"""
-        return [
-            self._card("任务概览", self._task_overview_rows()),
-            self._card("目录树缓存", self._cache_rows()),
-            self._card("失效 strm（最近一次检测）", self._broken_rows(), [
-                self._col(6, [{
-                    "component": "VBtn",
-                    "props": {
-                        "color": "info", "variant": "tonal", "prepend-icon": "mdi-magnify-scan",
-                        "onclick": "function(e) { alert('已开始检测，完成后本页会刷新出清单');"
-                                   " window.MoviePilotAPI.post('plugin/OpenListStrm/broken/scan', {})"
-                                   ".then(function(r) { alert(r && r.message ? r.message : '检测完成');"
-                                   " location.reload() })"
-                                   ".catch(function(err) { console.error(err); alert('检测失败') }) }",
-                    },
-                    "text": "① 检测失效 strm",
-                }]),
-                self._col(6, [{
-                    "component": "VBtn",
-                    "props": {
-                        "color": "error", "variant": "tonal", "prepend-icon": "mdi-delete-sweep",
-                        "disabled": not self._broken_items,
-                        "onclick": "function(e) {"
-                                   " if (!confirm('确认清理上方列出的失效项？\\n将按当前开关删除 strm/硬链接/转移记录，不可撤销。')) return;"
-                                   " window.MoviePilotAPI.post('plugin/OpenListStrm/broken/cleanup', {})"
-                                   ".then(function(r) { alert(r && r.message ? r.message : '清理完成');"
-                                   " location.reload() })"
-                                   ".catch(function(err) { console.error(err); alert('清理失败') }) }",
-                    },
-                    "text": "② 清理失效项（需先检测）" if self._broken_items else "② 清理失效项（先执行检测）",
-                }]),
-            ]),
-            self._card("危险操作", [
-                {
-                    "component": "VAlert",
-                    "props": {
-                        "type": "warning", "variant": "tonal",
-                        "text": "清空全部 strm 会删除所有任务输出目录下的 .strm 文件。"
-                                "请先预览清单确认无误后再执行。",
-                        "style": "white-space: pre-line;",
-                    },
-                },
-                {
-                    "component": "VRow",
-                    "content": [
-                        self._col(6, [{
-                            "component": "VBtn",
-                            "props": {
-                                "color": "info", "variant": "tonal", "prepend-icon": "mdi-format-list-bulleted",
-                                "onclick": "function(e) { window.MoviePilotAPI.get('plugin/OpenListStrm/strm/preview')"
-                                           ".then(function(r) {"
-                                           " var d = (r && r.data) || {};"
-                                           " var list = (d.files || []).slice(0, 15).join('\\n');"
-                                           " alert('共 ' + (d.count || 0) + ' 个 strm 将被删除' +"
-                                           " (d.truncated ? '（仅显示前 200 条）' : '') + '：\\n\\n' + list) })"
-                                           ".catch(function(err) { console.error(err); alert('预览失败') }) }",
-                            },
-                            "text": "① 预览将被清空的 strm",
-                        }]),
-                        self._col(6, [{
-                            "component": "VBtn",
-                            "props": {
-                                "color": "error", "variant": "tonal", "prepend-icon": "mdi-delete-forever",
-                                "onclick": "function(e) {"
-                                           " if (!confirm('确认删除所有任务输出目录下的 .strm 文件？此操作不可撤销。\\n建议先点左侧按钮预览清单。')) return;"
-                                           " window.MoviePilotAPI.post('plugin/OpenListStrm/strm/clear', {})"
-                                           ".then(function(r) { alert(r && r.message ? r.message : '已清空') })"
-                                           ".catch(function(err) { console.error(err); alert('清空失败') }) }",
-                            },
-                            "text": "② 清空全部 strm",
-                        }]),
-                    ],
-                },
-            ]),
-        ]
+        """返回详情页：状态概览、任务表格、缓存统计、失效检测清理与危险操作。"""
+        cache_stats_by_task = {
+            task.id: self._make_cache(task.id).stats()
+            for task in self._tasks
+        }
+        return build_page(
+            enabled=self._enabled,
+            use_index=self._use_index,
+            workers=self._workers,
+            cache_enabled=self._cache_enabled,
+            tasks=self._tasks,
+            cache_stats_by_task=cache_stats_by_task,
+            broken_items=self._broken_items,
+            broken_display_limit=self._broken_display_limit,
+            cleanup_delete_strm=self._cleanup_delete_strm,
+            cleanup_delete_hardlinks=self._cleanup_delete_hardlinks,
+            cleanup_delete_records=self._cleanup_delete_records,
+            last_run_stats=self._last_run_stats,
+            last_action_notice=self._last_action_notice,
+            pending_confirm=self._pending_confirm,
+            strm_preview=self._strm_preview,
+        )
 
     # ------------------------------------------------------------------ 业务
     def run_all_tasks(self) -> None:
@@ -835,6 +478,18 @@ class OpenListStrm(_PluginBase):
 
         elapsed = round((datetime.datetime.now() - started).total_seconds(), 1)
         cache_stats = result.cache or {}
+        self._last_run_stats = {
+            **self._last_run_stats,
+            task.id: {
+                "created": created,
+                "skipped": skipped,
+                "videos": result.videos_found,
+                "elapsed": elapsed,
+                "scan": round(scan_seconds, 2),
+                "write": round(write_seconds, 2),
+                "at": datetime.datetime.now().strftime("%H:%M:%S"),
+            },
+        }
         logger.info(
             f"任务「{task.display_name}」完成：目录 {result.dirs_scanned} 个、"
             f"视频 {result.videos_found} 个，新增 strm {created}、跳过 {skipped}"
@@ -1231,17 +886,28 @@ class OpenListStrm(_PluginBase):
         self._notify_result(True, f"已清空目录树缓存（{count} 个目录）")
 
     # ------------------------------------------------------------------ API 实现
+    def _set_notice(self, level: str, message: str) -> None:
+        """记录详情页顶部提示信息，供页内刷新后展示。"""
+        now = datetime.datetime.now().strftime("%H:%M:%S")
+        self._last_action_notice = (level, message, now)
+
     def api_run(self) -> Dict[str, Any]:
         """API：立即执行全部任务。"""
         self._cancelled = False
         self.run_all_tasks()
-        return {"success": True, "message": "全部任务已执行，请查看日志"}
+        message = "全部任务已执行，请查看任务概览或日志"
+        self._set_notice("success", message)
+        return {"success": True, "message": message}
 
     def api_run_one(self, task_id: str) -> Dict[str, Any]:
         """API：执行指定任务。"""
         self._cancelled = False
         self.run_task_by_id(task_id)
-        return {"success": True, "message": f"任务 {task_id} 已执行"}
+        task = next((t for t in self._tasks if t.id == task_id), None)
+        label = task.display_name if task else task_id
+        message = f"任务「{label}」已执行"
+        self._set_notice("success", message)
+        return {"success": True, "message": message}
 
     def api_status(self) -> Dict[str, Any]:
         """API：任务与缓存状态。"""
@@ -1260,16 +926,25 @@ class OpenListStrm(_PluginBase):
     def api_cache_clear(self) -> Dict[str, Any]:
         """API：清空缓存。"""
         self.clear_cache()
-        return {"success": True, "message": "目录树缓存已清空"}
+        message = "目录树缓存已清空"
+        self._set_notice("success", message)
+        return {"success": True, "message": message}
 
     def api_broken_scan(self) -> Dict[str, Any]:
         """API：检测失效 strm。"""
         self._cancelled = False
-        return self.detect_broken()
+        self._pending_confirm = ""
+        res = self.detect_broken()
+        level = "warning" if self._broken_items else "success"
+        self._set_notice(level, res.get("message") or "检测完成")
+        return res
 
     def api_broken_cleanup(self) -> Dict[str, Any]:
         """API：清理失效 strm。"""
-        return self.cleanup_broken()
+        self._pending_confirm = ""
+        res = self.cleanup_broken()
+        self._set_notice("success" if res.get("success") else "error", res.get("message") or "清理完成")
+        return res
 
     def api_broken_list(self) -> Dict[str, Any]:
         """API：查看上次检测结果。"""
@@ -1278,19 +953,41 @@ class OpenListStrm(_PluginBase):
     def api_strm_preview(self) -> Dict[str, Any]:
         """API：预览将被清空的 strm 清单（只读，不删除）。"""
         files = self._collect_all_strm()
+        data = {
+            "count": len(files),
+            "files": [str(p) for p in files[:200]],
+            "truncated": len(files) > 200,
+        }
+        self._strm_preview = data
+        self._pending_confirm = ""
+        message = f"共 {len(files)} 个 strm 文件待处理"
+        self._set_notice("warning" if files else "info", f"预览完成：{message}")
         return {
             "success": True,
-            "data": {
-                "count": len(files),
-                "files": [str(p) for p in files[:200]],
-                "truncated": len(files) > 200,
-            },
-            "message": f"共 {len(files)} 个 strm 文件待处理",
+            "data": data,
+            "message": message,
         }
 
     def api_strm_clear(self) -> Dict[str, Any]:
         """API：清空全部 strm（由用户确认后调用）。"""
-        return self.clear_all_strm()
+        self._strm_preview = None
+        self._pending_confirm = ""
+        res = self.clear_all_strm()
+        self._set_notice("success" if res.get("success") else "error", res.get("message") or "已清空")
+        return res
+
+    def api_page_confirm(self, action: str = "") -> Dict[str, Any]:
+        """API：切换详情页危险操作的二次确认状态（不执行删除）。"""
+        if action == "broken_cleanup" and self._broken_items:
+            self._pending_confirm = "broken_cleanup"
+            message = f"请确认是否清理全部 {len(self._broken_items)} 个失效项"
+            self._set_notice("warning", message)
+            return {"success": True, "message": message}
+        self._pending_confirm = ""
+        self._strm_preview = None
+        message = "已取消待确认操作"
+        self._set_notice("info", message)
+        return {"success": True, "message": message}
 
     def api_test(self, task_id: str = "") -> Dict[str, Any]:
         """API：测试 OpenList 连通性。
@@ -1299,7 +996,9 @@ class OpenListStrm(_PluginBase):
         """
         tasks = [t for t in self._tasks if t.enabled and t.openlist_url]
         if not tasks:
-            return {"success": False, "message": "没有启用中且已配置 OpenList 地址的任务"}
+            message = "没有启用中且已配置 OpenList 地址的任务"
+            self._set_notice("warning", message)
+            return {"success": False, "message": message}
 
         task = next((t for t in tasks if t.id == task_id), tasks[0])
         try:
@@ -1313,15 +1012,21 @@ class OpenListStrm(_PluginBase):
             rules, _ = parse_rules(task.rules)
             root = rules[0].remote_path if rules else "/"
             entries = client.list_dir(root)
+            message = f"任务「{task.display_name}」连接成功，{root} 下有 {len(entries)} 个条目"
+            self._set_notice("success", message)
             return {
                 "success": True,
-                "message": f"任务「{task.display_name}」连接成功，{root} 下有 {len(entries)} 个条目",
+                "message": message,
                 "data": {"task": task.id, "path": root, "count": len(entries)},
             }
         except OpenListError as err:
-            return {"success": False, "message": f"连接失败：{err}"}
+            message = f"连接失败：{err}"
+            self._set_notice("error", message)
+            return {"success": False, "message": message}
         except Exception as err:  # noqa: BLE001
-            return {"success": False, "message": f"未预期错误：{err}"}
+            message = f"未预期错误：{err}"
+            self._set_notice("error", message)
+            return {"success": False, "message": message}
 
     def api_browse(self, path: str = "/", task_id: str = "") -> Dict[str, Any]:
         """API：浏览指定目录。
@@ -1358,99 +1063,6 @@ class OpenListStrm(_PluginBase):
             return {"success": False, "message": f"浏览失败：{err}"}
         except Exception as err:  # noqa: BLE001
             return {"success": False, "message": f"未预期错误：{err}"}
-
-    # ------------------------------------------------------------------ 页面辅助
-    @staticmethod
-    def _col(md: int, content: List[dict]) -> dict:
-        return {"component": "VCol", "props": {"cols": 12, "md": md}, "content": content}
-
-    @staticmethod
-    def _card(title: str, rows: List[dict], actions: Optional[List[dict]] = None) -> dict:
-        """构造一个卡片，可选在底部追加操作按钮行。"""
-        body: List[dict] = list(rows) or [
-            {"component": "VLabel", "props": {"text": "暂无数据"}}
-        ]
-        if actions:
-            body.append({"component": "VDivider", "props": {"class": "my-3"}})
-            body.append({"component": "VRow", "content": actions})
-        return {
-            "component": "VCard",
-            "props": {"variant": "tonal", "class": "mb-4"},
-            "content": [
-                {"component": "VCardTitle", "props": {"text": title}},
-                {"component": "VCardText", "content": body},
-            ],
-        }
-
-    def _task_overview_rows(self) -> List[dict]:
-        if not self._tasks:
-            return [{"component": "VLabel", "props": {"text": "尚未配置任务"}}]
-        rows = []
-        for task in self._tasks:
-            state = "启用" if task.enabled else "停用"
-            rules, _ = parse_rules(task.rules)
-            rows.append({
-                "component": "VRow",
-                "content": [
-                    self._col(3, [{"component": "VLabel", "props": {"text": task.display_name}}]),
-                    self._col(2, [{"component": "VLabel", "props": {"text": state}}]),
-                    self._col(3, [{"component": "VLabel", "props": {"text": task.cron or "（默认 04:30）"}}]),
-                    self._col(4, [{"component": "VLabel", "props": {"text": f"{len(rules)} 条规则"}}]),
-                ],
-            })
-        return rows
-
-    def _cache_rows(self) -> List[dict]:
-        if not self._tasks:
-            return []
-        rows = []
-        for task in self._tasks:
-            stats = self._make_cache(task.id).stats()
-            rows.append({
-                "component": "VRow",
-                "content": [
-                    self._col(3, [{"component": "VLabel", "props": {"text": task.display_name}}]),
-                    self._col(3, [{"component": "VLabel", "props": {"text": f"目录 {stats['dirs']} 个"}}]),
-                    self._col(3, [{"component": "VLabel", "props": {"text": f"条目 {stats['entries']} 条"}}]),
-                    self._col(3, [{"component": "VLabel", "props": {"text": f"{stats['size_kb']} KB"}}]),
-                ],
-            })
-        return rows
-
-    def _broken_rows(self) -> List[dict]:
-        if not self._broken_items:
-            return [{"component": "VLabel", "props": {"text": "暂无失效记录，可点「① 检测失效 strm」"}}]
-        total = len(self._broken_items)
-        shown = self._broken_items[:self._broken_display_limit]
-        rows: List[dict] = []
-        # 明确告知总数与截断情况，避免"看到 50 条却清理了 60 条"
-        rows.append({
-            "component": "VAlert",
-            "props": {
-                "type": "warning", "variant": "tonal", "density": "compact",
-                "class": "mb-2",
-                "text": (f"共 {total} 个失效项"
-                         + (f"，下表仅显示前 {len(shown)} 个（清理时会处理全部 {total} 个）"
-                            if total > len(shown) else "")),
-            },
-        })
-        for item in shown:
-            extra = []
-            if item.get("hardlinks"):
-                extra.append(f"硬链接 {len(item['hardlinks'])}")
-            if item.get("records"):
-                extra.append(f"记录 {len(item['records'])}")
-            if item.get("task"):
-                extra.append(str(item["task"]))
-            rows.append({
-                "component": "VRow",
-                "content": [
-                    self._col(5, [{"component": "VLabel", "props": {"text": item.get("remote", "")}}]),
-                    self._col(4, [{"component": "VLabel", "props": {"text": item.get("reason", "")}}]),
-                    self._col(3, [{"component": "VLabel", "props": {"text": "、".join(extra)}}]),
-                ],
-            })
-        return rows
 
     # ------------------------------------------------------------------ 工具
     def _make_client(
