@@ -6,6 +6,11 @@ https://github.com/G1deonChan/MoviePilot-Plugins
 
 ## 插件列表
 
+### [订阅路径屏蔽](./docs/subscribepathfilter.md) · V3
+
+按目录屏蔽虚拟媒体对订阅进度的影响。保留同集的本地视频和其他目录中的 STRM，
+支持 Emby 分集过滤、订阅文件详情过滤及历史进度修复预览。适用于 MoviePilot v3.3.10。
+
 ### [OpenList Strm](./docs/openliststrm.md) · V3
 
 > **无需挂载**，直接读取 OpenList 目录树生成 strm 文件，交由 MoviePilot 刮削入库。
